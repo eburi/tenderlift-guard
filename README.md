@@ -60,7 +60,11 @@ c++ -std=c++17 -Wall -I. tests/test_battery.cpp -o /tmp/test_battery && /tmp/tes
   if it finds it on.
 - **Events:** `esphome.tenderlift_guard` with `type` (`request`,
   `confirm_request`, `armed`, `disarmed`, `unconfirmed`, `request_ignored`,
-  `fault`, `fault_cleared`, `learned`, `learn_failed`) and `detail`.
+  `fault`, `fault_cleared`, `learned`, `learn_failed`, `unknown_remote`) and
+  `detail`.
+- **Unlearned remote:** asks for nothing. While the guard is idle it shows
+  `unknown remote <ID>` on the display and in "Last event" and fires an
+  `unknown_remote` event, once per remote and again after 60 s of silence.
 
 The fingerprint of a remote is bytes 1–4 of its frame (`00001234` in the
 examples and tests; the real remote's ID is not published).
@@ -93,6 +97,8 @@ this board is.
    switch the receiver, on or off.
 3. Press "Learn remote" (or hold the PRG button 3 s), then press UP three
    times and DOWN three times within 30 s.
+4. Repeat step 3 for each further remote, one remote per run. Up to three
+   are stored; "Learned remotes" lists them and "Forget remotes" removes all.
 
 ## Build and flash
 

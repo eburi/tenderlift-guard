@@ -35,6 +35,7 @@ static const uint32_t BURST_WINDOW_MS = 30000;     // more than BURST_MAX presse
 static const int BURST_MAX = 20;                   //   in this window is a fault
 static const uint32_t ON_GRACE_MS = 15000;         // time for HA to report "on"
 static const uint32_t OFF_RETRY_MS = 5000;
+static const uint32_t UNKNOWN_QUIET_MS = 60000;    // report an unlearned remote again after this silence
 
 enum class State { IDLE, PENDING, ARMED, FAULT, LEARNING };
 enum class Confirm { GESTURE, PHONE, BOTH };
@@ -110,6 +111,7 @@ class Guard {
     }
     if (!known_(id)) {
       foreign++;
+      unknown_frame_(f[0], id, now);
       return;
     }
     matched++;
@@ -365,6 +367,25 @@ class Guard {
     actions_.push_back({Act::NOTIFY_FAULT, "", reason});
   }
 
+  // A remote that is not learned never requests anything. While idle, say so
+  // (display, "Last event", an unknown_remote event), once per remote and
+  // again after UNKNOWN_QUIET_MS without frames from it, so that pressing an
+  // unlearned remote does not look like a dead guard.
+  void unknown_frame_(uint8_t type, uint32_t id, uint32_t now) {
+    bool fresh = id != unknown_id_ || !unknown_seen_ || now - unknown_last_ > UNKNOWN_QUIET_MS;
+    if (type != TYPE_BUTTON || state != State::IDLE)
+      return;
+    unknown_id_ = id;
+    unknown_seen_ = true;
+    unknown_last_ = now;
+    if (!fresh)
+      return;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "unknown remote %08X", (unsigned) id);
+    last_activity = now;
+    event_("unknown_remote", buf);
+  }
+
   void press_begin_(uint32_t now, uint8_t button) {
     press_active_ = true;
     press_button_ = button;
@@ -488,6 +509,9 @@ class Guard {
   // receiver switch
   bool boot_checked_{false}, off_pending_{false};
   uint32_t off_sent_{0};
+  // unlearned remote last reported
+  uint32_t unknown_id_{0}, unknown_last_{0};
+  bool unknown_seen_{false};
   // learning
   uint32_t learn_until_{0}, learn_id_{0}, learn_last_{0};
   int learn_frames_{0}, learn_presses_{0};

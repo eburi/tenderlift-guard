@@ -263,6 +263,42 @@ int main() {
     for (int i = 0; i < 200; i++) { s.now += 100; s.g.tick(s.now); s.g.take_actions(); }
     CHECK(s.g.state == State::IDLE);
   }
+  {  // an unlearned remote is reported, once per burst of presses, and asks for nothing
+    Sim s = Sim::learned();
+    s.taps(OTHER, 6);
+    int n = 0;
+    for (auto &e : s.events) n += e == "unknown_remote";
+    CHECK(n == 1 && s.on == 0 && s.g.state == State::IDLE && s.g.last_event == "unknown remote 00009917");
+    s.wait(61000);
+    s.press(OTHER, 200);
+    n = 0;
+    for (auto &e : s.events) n += e == "unknown_remote";
+    CHECK(n == 2);
+  }
+  {  // a second remote is learned next to the first; both arm, forgetting removes both
+    Sim s = Sim::learned();
+    s.g.learn_start(s.now);
+    s.taps(OTHER, 6); s.wait(1000);
+    CHECK(s.saw("learned") && s.g.ids[0] == 0x00001234 && s.g.ids[1] == 0x00009917);
+    CHECK(s.g.fingerprints() == "00001234, 00009917");
+    s.g.learn_start(s.now);  // learning it again is refused
+    s.taps(OTHER, 6); s.wait(1000);
+    CHECK(s.saw("learn_failed") && s.g.ids[2] == 0);
+    uint8_t up2[8], down2[8];
+    memcpy(up2, OTHER, 8);
+    memcpy(down2, OTHER, 8);
+    down2[6] = BUTTON_DOWN;
+    s.taps(up2, 3); s.taps(down2, 3); s.wait(2000);
+    CHECK(s.g.state == State::ARMED && s.on == 1 && !s.saw("unknown_remote"));
+    s.g.disarm(s.now);
+    s.drain();
+    s.sequence();  // the first remote still works
+    CHECK(s.g.state == State::ARMED && s.on == 2);
+    s.g.disarm(s.now);
+    s.drain();
+    s.g.forget(s.now);
+    CHECK(s.g.fingerprints() == "none");
+  }
   printf("all guard tests passed\n");
   return 0;
 }
