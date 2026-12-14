@@ -54,13 +54,22 @@ c++ -std=c++17 -Wall -I. tests/test_battery.cpp -o /tmp/test_battery && /tmp/tes
   stuck-TX threshold while the receiver is off (120 s while armed, so a normal
   lift run is not a fault), or more than 20 presses in 30 s. The receiver is
   switched off, HA gets an event and a persistent notification, and the fault
-  stays latched, across reboots, until "Clear fault".
+  stays latched, across reboots, until "Clear fault" or until it recovers.
+- **Fault recovery:** once the learned remotes have sent nothing for "Fault
+  auto-recovery" (5 min, 0 = never) the fault clears itself and the guard is
+  IDLE again. Every frame of a learned remote, and a reboot, starts that time
+  again, so a remote that is still transmitting stays in FAULT. The display
+  shows the time left.
 - **Lockout:** requests are ignored and reported; the fault guard keeps working.
 - **Reboot:** comes up IDLE (or FAULT if latched) and switches the receiver off
   if it finds it on.
 - **Events:** `esphome.tenderlift_guard` with `type` (`request`,
   `confirm_request`, `armed`, `disarmed`, `unconfirmed`, `request_ignored`,
-  `fault`, `fault_cleared`, `learned`, `learn_failed`) and `detail`.
+  `fault`, `fault_cleared`, `learned`, `learn_failed`, `unknown_remote`) and
+  `detail`.
+- **Unlearned remote:** asks for nothing. While the guard is idle it shows
+  `unknown remote <ID>` on the display and in "Last event" and fires an
+  `unknown_remote` event, once per remote and again after 60 s of silence.
 
 The fingerprint of a remote is bytes 1–4 of its frame (`00001234` in the
 examples and tests; the real remote's ID is not published).
@@ -93,6 +102,8 @@ this board is.
    switch the receiver, on or off.
 3. Press "Learn remote" (or hold the PRG button 3 s), then press UP three
    times and DOWN three times within 30 s.
+4. Repeat step 3 for each further remote, one remote per run. Up to three
+   are stored; "Learned remotes" lists them and "Forget remotes" removes all.
 
 ## Build and flash
 

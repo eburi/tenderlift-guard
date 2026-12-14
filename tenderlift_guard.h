@@ -35,6 +35,7 @@ static const uint32_t BURST_WINDOW_MS = 30000;     // more than BURST_MAX presse
 static const int BURST_MAX = 20;                   //   in this window is a fault
 static const uint32_t ON_GRACE_MS = 15000;         // time for HA to report "on"
 static const uint32_t OFF_RETRY_MS = 5000;
+static const uint32_t UNKNOWN_QUIET_MS = 60000;    // report an unlearned remote again after this silence
 
 enum class State { IDLE, PENDING, ARMED, FAULT, LEARNING };
 enum class Confirm { GESTURE, PHONE, BOTH };
@@ -50,6 +51,7 @@ struct Config {
   uint32_t arm_window_ms{600000}, stuck_ms{8000};
   uint32_t gap_ms{3000};    // longest pause between two presses of the sequence
   uint32_t pause_ms{2000};  // quiet time after the sequence before it arms
+  uint32_t fault_recover_ms{300000};  // a fault clears itself after this long without frames; 0 = never
   Confirm confirm{Confirm::GESTURE};
   bool lockout{false}, manual_auto_off{true};
 };
@@ -110,11 +112,14 @@ class Guard {
     }
     if (!known_(id)) {
       foreign++;
+      unknown_frame_(f[0], id, now);
       return;
     }
     matched++;
     last_rssi = rssi;
     last_activity = now;
+    fault_quiet_since_ = now;
+    fault_quiet_valid_ = true;
     if (f[0] == TYPE_BUTTON) {
       if (!press_active_)
         press_begin_(now, f[6]);
@@ -196,6 +201,15 @@ class Guard {
           learn_finish_(now);
         break;
       case State::FAULT:
+        // Recovery: the learned remotes have been silent for the whole period,
+        // so nothing is stuck. After a reboot the period starts again.
+        if (!fault_quiet_valid_) {
+          fault_quiet_valid_ = true;
+          fault_quiet_since_ = now;
+        }
+        if (cfg.fault_recover_ms > 0 && !press_active_ && past(now, fault_quiet_since_ + cfg.fault_recover_ms))
+          clear_fault(now, "fault cleared automatically: remote quiet for " +
+                               std::to_string(cfg.fault_recover_ms / 60000) + " min");
         break;
     }
 
@@ -230,12 +244,12 @@ class Guard {
     last_activity = now;
   }
 
-  void clear_fault(uint32_t now) {
+  void clear_fault(uint32_t now, const std::string &detail = "fault cleared") {
     if (state != State::FAULT)
       return;
     state = State::IDLE;
     actions_.push_back({Act::SAVE, "", ""});
-    event_("fault_cleared", "fault cleared");
+    event_("fault_cleared", detail);
     last_activity = now;
   }
 
@@ -285,6 +299,14 @@ class Guard {
     if (state != State::ARMED || !timed_ || past(now, armed_until_))
       return 0;
     return (armed_until_ - now + 999) / 1000;
+  }
+
+  // seconds until a fault clears itself if the remote stays quiet; 0 = it will not
+  uint32_t fault_remaining_s(uint32_t now) const {
+    if (state != State::FAULT || cfg.fault_recover_ms == 0 || !fault_quiet_valid_)
+      return 0;
+    uint32_t until = fault_quiet_since_ + cfg.fault_recover_ms;
+    return past(now, until) ? 1 : (until - now + 999) / 1000;
   }
 
   uint32_t learn_remaining_s(uint32_t now) const {
@@ -359,10 +381,31 @@ class Guard {
       return;
     state = State::FAULT;
     last_activity = now;
+    fault_quiet_since_ = now;
+    fault_quiet_valid_ = true;
     receiver_off_(now);
     actions_.push_back({Act::SAVE, "", ""});
     event_("fault", reason);
     actions_.push_back({Act::NOTIFY_FAULT, "", reason});
+  }
+
+  // A remote that is not learned never requests anything. While idle, say so
+  // (display, "Last event", an unknown_remote event), once per remote and
+  // again after UNKNOWN_QUIET_MS without frames from it, so that pressing an
+  // unlearned remote does not look like a dead guard.
+  void unknown_frame_(uint8_t type, uint32_t id, uint32_t now) {
+    bool fresh = id != unknown_id_ || !unknown_seen_ || now - unknown_last_ > UNKNOWN_QUIET_MS;
+    if (type != TYPE_BUTTON || state != State::IDLE)
+      return;
+    unknown_id_ = id;
+    unknown_seen_ = true;
+    unknown_last_ = now;
+    if (!fresh)
+      return;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "unknown remote %08X", (unsigned) id);
+    last_activity = now;
+    event_("unknown_remote", buf);
   }
 
   void press_begin_(uint32_t now, uint8_t button) {
@@ -488,6 +531,12 @@ class Guard {
   // receiver switch
   bool boot_checked_{false}, off_pending_{false};
   uint32_t off_sent_{0};
+  // fault recovery: time of the last frame of a learned remote
+  uint32_t fault_quiet_since_{0};
+  bool fault_quiet_valid_{false};
+  // unlearned remote last reported
+  uint32_t unknown_id_{0}, unknown_last_{0};
+  bool unknown_seen_{false};
   // learning
   uint32_t learn_until_{0}, learn_id_{0}, learn_last_{0};
   int learn_frames_{0}, learn_presses_{0};
