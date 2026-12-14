@@ -1,0 +1,262 @@
+# Tenderlift Guard - Heltec WiFi LoRa 32 V3 (ESP32-S3 + SX1262)
+#
+# STAGE: commissioning probe (Step 2). The guard logic of Step 3 is not here
+# yet; this firmware only characterises the Quick RRC remote's signal.
+#
+# RECEIVE ONLY. Never add sx126x.send_packet or sx126x.set_mode_tx.
+
+substitutions:
+  # Placeholders until Step 2 has measured the remote. Not guesses about Quick.
+  listen_freq_hz: "868300000"
+  listen_bw: "58_6kHz"
+  listen_bw_enum: "esphome::sx126x::SX126X_BW_58600"
+
+esphome:
+  name: tenderlift-guard
+  friendly_name: Tenderlift Guard
+  includes:
+    - tenderlift_probe.h
+  on_boot:
+    # Vext (GPIO36, active low) powers the OLED and its I2C pull-ups. It must
+    # be on before the I2C bus sets up (priority 1000), which is earlier than
+    # any output component, or the bus finds SCL held low.
+    - priority: 1100
+      then:
+        - lambda: |-
+            gpio_reset_pin(GPIO_NUM_36);
+            gpio_set_direction(GPIO_NUM_36, GPIO_MODE_OUTPUT);
+            gpio_set_level(GPIO_NUM_36, 0);
+            delay(50);
+    - priority: 600
+      then:
+        - lambda: tlprobe::set_listen(${listen_freq_hz}, ${listen_bw_enum});
+
+esp32:
+  board: heltec_wifi_lora_32_V3
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  hardware_uart: UART0  # the CP2102 bridge
+  baud_rate: 115200
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+spi:
+  clk_pin: GPIO9
+  mosi_pin: GPIO10
+  miso_pin: GPIO11
+
+sx126x:
+  id: radio
+  hw_version: sx1262
+  cs_pin: GPIO8
+  rst_pin: GPIO12
+  busy_pin: GPIO13
+  dio1_pin: GPIO14
+  rf_switch: true
+  tcxo_voltage: 1_8V
+  tcxo_delay: 5ms
+  pa_power: -3  # never used; the lowest value the component accepts
+  modulation: FSK
+  frequency: ${listen_freq_hz}
+  bandwidth: ${listen_bw}
+  bitrate: 4800
+  deviation: 5kHz
+  sync_value: [0x2D, 0xD4]
+  preamble_detect: 2
+  on_packet:
+    then:
+      - lambda: |-
+          std::string hex = format_hex(x);
+          ESP_LOGD("radio", "PACKET rssi=%.1f len=%u %s", rssi, (unsigned) x.size(), hex.c_str());
+          static uint32_t last_publish = 0;
+          if (millis() - last_publish > 2000) {  // a held button sends ~50 packets/s
+            last_publish = millis();
+            id(last_packet).publish_state(hex.substr(0, 250));
+          }
+
+i2c:
+  sda: GPIO17
+  scl: GPIO18
+
+font:
+  - file: "fonts/Roboto-Medium.ttf"
+    id: font_small
+    size: 10
+
+display:
+  - platform: ssd1306_i2c
+    model: "SSD1306 128x64"
+    reset_pin: GPIO21
+    address: 0x3C
+    update_interval: 1s
+    lambda: |-
+      it.print(0, 0, id(font_small), "Tenderlift probe");
+      it.print(0, 14, id(font_small), tlprobe::st().status.c_str());
+      it.printf(0, 28, id(font_small), "%.3f MHz", id(probe_centre).state);
+      it.print(0, 42, id(font_small), tlprobe::st().result.substr(0, 24).c_str());
+
+interval:
+  - interval: 20ms
+    then:
+      - lambda: |-
+          if (tlprobe::tick(*id(radio)))
+            id(probe_result).publish_state(tlprobe::st().result);
+
+number:
+  - platform: template
+    id: probe_centre
+    name: "Probe centre"
+    unit_of_measurement: MHz
+    min_value: 863
+    max_value: 870
+    step: 0.001
+    initial_value: 869
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: probe_span
+    name: "Probe span"
+    unit_of_measurement: kHz
+    min_value: 20
+    max_value: 7000
+    step: 10
+    initial_value: 2000
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: probe_step
+    name: "Probe step"
+    unit_of_measurement: kHz
+    min_value: 2
+    max_value: 200
+    step: 1
+    initial_value: 25
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: probe_seconds
+    name: "Probe duration"
+    unit_of_measurement: s
+    min_value: 5
+    max_value: 120
+    step: 5
+    initial_value: 20
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: probe_threshold
+    name: "Capture threshold"
+    unit_of_measurement: dBm
+    min_value: -120
+    max_value: -20
+    step: 1
+    initial_value: -70
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: probe_capture_bw
+    name: "Capture bandwidth"
+    unit_of_measurement: kHz
+    min_value: 5
+    max_value: 467
+    step: 1
+    initial_value: 234
+    optimistic: true
+    restore_value: true
+    mode: box
+
+  - platform: template
+    id: sniff_bitrate
+    name: "Sniff bitrate"
+    unit_of_measurement: bit/s
+    min_value: 600
+    max_value: 300000
+    step: 1
+    initial_value: 38400
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: sniff_bw
+    name: "Sniff bandwidth"
+    unit_of_measurement: kHz
+    min_value: 5
+    max_value: 467
+    step: 1
+    initial_value: 234
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: sniff_len
+    name: "Sniff length"
+    min_value: 1
+    max_value: 255
+    step: 1
+    initial_value: 40
+    optimistic: true
+    restore_value: true
+    mode: box
+
+text:
+  - platform: template
+    id: sniff_sync
+    name: "Sniff sync"
+    mode: text
+    optimistic: true
+    initial_value: "AAAA"
+    restore_value: true
+
+button:
+  - platform: template
+    name: "Sniff apply"
+    on_press:
+      - lambda: |-
+          tlprobe::sniff(*id(radio), id(probe_centre).state, id(sniff_bitrate).state, id(sniff_bw).state,
+                         id(sniff_len).state, id(sniff_sync).state);
+  - platform: template
+    name: "Probe sweep"
+    on_press:
+      - lambda: |-
+          tlprobe::start_sweep(*id(radio), id(probe_centre).state, id(probe_span).state,
+                               id(probe_step).state, id(probe_seconds).state);
+  - platform: template
+    name: "Probe capture"
+    on_press:
+      - lambda: |-
+          tlprobe::start_capture(*id(radio), id(probe_centre).state, id(probe_capture_bw).state,
+                                 id(probe_threshold).state, id(probe_seconds).state);
+  - platform: template
+    name: "Probe stop"
+    on_press:
+      - lambda: tlprobe::stop(*id(radio));
+
+text_sensor:
+  - platform: template
+    id: probe_result
+    name: "Probe result"
+    entity_category: diagnostic
+  - platform: template
+    id: last_packet
+    name: "Last packet"
+    entity_category: diagnostic

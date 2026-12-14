@@ -1,0 +1,603 @@
+# Tenderlift Guard - Heltec WiFi LoRa 32 V3 (ESP32-S3 + SX1262)
+#
+# Listens for the Quick RRC tender-lift remote and asks Home Assistant to power
+# the Quick receiver for a limited time. The logic is in tenderlift_guard.h.
+#
+# RECEIVE ONLY. Never add sx126x.send_packet or sx126x.set_mode_tx.
+# FAIL SAFE = receiver off.
+
+substitutions:
+  receiver_entity: switch.scheiber_tenderlift
+  # VBAT divider 390k/100k. Calibrate: (multimeter V) / (reported V) * 4.9
+  vbat_factor: "4.9"
+
+esphome:
+  name: tenderlift-guard
+  friendly_name: Tenderlift Guard
+  includes:
+    - tenderlift_guard.h
+    - tenderlift_battery.h
+  on_boot:
+    # Vext (GPIO36, active low) powers the OLED and its I2C pull-ups. It must
+    # be on before the I2C bus sets up (priority 1000), which is earlier than
+    # any output component, or the bus finds SCL held low.
+    - priority: 1100
+      then:
+        - lambda: |-
+            gpio_reset_pin(GPIO_NUM_36);
+            gpio_set_direction(GPIO_NUM_36, GPIO_MODE_OUTPUT);
+            gpio_set_level(GPIO_NUM_36, 0);
+            delay(50);
+    - priority: 600
+      then:
+        - lambda: |-
+            auto &g = tlg::guard();
+            g.ids[0] = id(remote_1);
+            g.ids[1] = id(remote_2);
+            g.ids[2] = id(remote_3);
+            g.restore_fault(id(fault_latched));
+            g.last_activity = millis();
+    - priority: -100
+      then:
+        - script.execute: measure_battery
+
+esp32:
+  board: heltec_wifi_lora_32_V3
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  hardware_uart: UART0  # the CP2102 bridge
+  baud_rate: 115200
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  on_client_disconnected:
+    # With no client left the switch state is no longer known.
+    - if:
+        condition:
+          not:
+            api.connected:
+        then:
+          - lambda: tlg::guard().on_switch(tlg::Sw::UNKNOWN, millis());
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+globals:
+  - id: remote_1
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: remote_2
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: remote_3
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: fault_latched
+    type: bool
+    restore_value: true
+    initial_value: "false"
+  - id: display_on
+    type: bool
+    initial_value: "true"
+  - id: bat_status  # (int) tlg::Bat, -1 = not measured yet
+    type: int
+    initial_value: "-1"
+  - id: bat_ctrl_on  # GPIO37 level that connects the VBAT divider, -1 = unknown
+    type: int
+    initial_value: "-1"
+
+spi:
+  clk_pin: GPIO9
+  mosi_pin: GPIO10
+  miso_pin: GPIO11
+
+# Radio settings measured in Step 2, docs/quick-rrc-signal.md.
+sx126x:
+  id: radio
+  hw_version: sx1262
+  cs_pin: GPIO8
+  rst_pin: GPIO12
+  busy_pin: GPIO13
+  dio1_pin: GPIO14
+  rf_switch: true
+  tcxo_voltage: 1_8V
+  tcxo_delay: 5ms
+  pa_power: -3  # never used; the lowest value the component accepts
+  modulation: FSK
+  frequency: 869795000
+  bandwidth: 234_3kHz
+  bitrate: 50000
+  sync_value: [0xC1, 0x94]
+  preamble_detect: 2
+  payload_length: 16  # Manchester coded; CRC is checked in software
+  on_packet:
+    then:
+      - lambda: |-
+          uint8_t f[8];
+          if (x.size() != 16 || !tlg::decode(x.data(), f)) {
+            ESP_LOGV("guard", "bad frame %s", format_hex(x).c_str());
+            return;
+          }
+          std::string hex = format_hex(f, 8);
+          ESP_LOGD("guard", "FRAME %s rssi=%.1f", hex.c_str(), rssi);
+          tlg::guard().on_frame(f, rssi, millis());
+          static uint32_t last_publish = 0;
+          if (millis() - last_publish > 2000) {  // a held button sends ~50 frames/s
+            last_publish = millis();
+            id(last_packet).publish_state(hex);
+          }
+
+i2c:
+  sda: GPIO17
+  scl: GPIO18
+  frequency: 400kHz
+
+font:
+  - file: "fonts/Roboto-Medium.ttf"
+    id: font_small
+    size: 10
+  - file: "fonts/Roboto-Medium.ttf"
+    id: font_big
+    size: 18
+
+display:
+  - platform: ssd1306_i2c
+    id: oled
+    model: "SSD1306 128x64"
+    reset_pin: GPIO21
+    address: 0x3C
+    update_interval: 1s
+    lambda: |-
+      auto &g = tlg::guard();
+      uint32_t now = millis();
+      it.print(0, 0, id(font_big), g.state_name());
+
+      // Battery, top right: icon on rows 0-6, percent below it.
+      {
+        const int bx = 112, by = 0, bw = 13, bh = 7;
+        int st = id(bat_status);
+        float soc = id(battery_soc).state;
+        bool known = st >= 0 && st != (int) tlg::Bat::ABSENT && !std::isnan(soc);
+        bool warn = st == (int) tlg::Bat::LOW || st == (int) tlg::Bat::CRITICAL;
+        if (!(warn && (now / 1000) % 2)) {  // blink at 1 Hz when low or critical
+          it.rectangle(bx, by, bw, bh);
+          it.filled_rectangle(bx + bw, by + 2, 2, 3);  // nub
+          if (known) {
+            int w = (int) roundf((bw - 4) * soc / 100.0f);
+            if (w > 0)
+              it.filled_rectangle(bx + 2, by + 2, w, bh - 4);
+          }
+        }
+        if (st == (int) tlg::Bat::EXTERNAL) {  // bolt left of the icon
+          it.line(109, 0, 106, 3);
+          it.line(106, 3, 109, 3);
+          it.line(109, 3, 106, 6);
+        }
+        if (known)
+          it.printf(127, 9, id(font_small), TextAlign::TOP_RIGHT, "%.0f%%", soc);
+        else
+          it.print(127, 9, id(font_small), TextAlign::TOP_RIGHT, "--");
+      }
+      if (g.state == tlg::State::LEARNING) {
+        it.print(0, 24, id(font_small), "Press UP 3x,");
+        it.print(0, 36, id(font_small), "then DOWN 3x");
+        it.printf(0, 50, id(font_small), "%u s left", (unsigned) g.learn_remaining_s(now));
+        return;
+      }
+      if (g.state == tlg::State::ARMED) {
+        uint32_t s = g.remaining_s(now);
+        if (s > 0)
+          it.printf(0, 24, id(font_small), "off in %u:%02u", (unsigned) (s / 60), (unsigned) (s % 60));
+        else
+          it.print(0, 24, id(font_small), "on, no time limit");
+      } else if (g.state == tlg::State::PENDING) {
+        it.printf(0, 24, id(font_small), "UP %d/3  DOWN %d/3%s", g.seq_up(), g.seq_down(),
+                  g.sequence_complete() ? "  wait" : "");
+      } else {
+        it.printf(0, 24, id(font_small), "remotes: %s", g.fingerprints().c_str());
+      }
+      it.print(0, 38, id(font_small), g.last_event.substr(0, 26).c_str());
+      it.printf(0, 52, id(font_small), "RSSI %.0f dBm  rx %u", g.last_rssi, (unsigned) g.matched);
+
+script:
+  # Battery: connect the divider with GPIO37, sample GPIO1, disconnect again.
+  # GPIO37's polarity differs between V3 revisions (reported LOW on V3.0, HIGH
+  # on V3.1/V3.2). Both levels are sampled and the higher reading is the real
+  # one; the other level reads ~0 V. The level found is logged.
+  - id: measure_battery
+    mode: single
+    then:
+      - lambda: |-
+          static bool init = false;
+          if (!init) {
+            init = true;
+            gpio_reset_pin(GPIO_NUM_37);
+            gpio_set_direction(GPIO_NUM_37, GPIO_MODE_OUTPUT);
+          }
+          gpio_set_level(GPIO_NUM_37, 1);
+          delay(10);
+          float hi = id(vbat_adc).sample();
+          gpio_set_level(GPIO_NUM_37, 0);
+          delay(10);
+          float lo = id(vbat_adc).sample();
+          float raw = std::max(hi, lo);
+          int on = hi >= lo ? 1 : 0;
+          gpio_set_level(GPIO_NUM_37, on ? 0 : 1);  // leave the divider disconnected
+          if (raw > 0.3f && on != id(bat_ctrl_on)) {
+            id(bat_ctrl_on) = on;
+            ESP_LOGI("battery", "VBAT divider is enabled by GPIO37 %s (hi=%.3f lo=%.3f)", on ? "HIGH" : "LOW", hi, lo);
+          }
+          ESP_LOGD("battery", "adc hi=%.3f lo=%.3f", hi, lo);
+          id(battery_voltage).publish_state(raw);
+  - id: receiver_on
+    mode: parallel
+    then:
+      - homeassistant.action:
+          action: switch.turn_on
+          data:
+            entity_id: ${receiver_entity}
+  - id: receiver_off
+    mode: parallel
+    then:
+      - homeassistant.action:
+          action: switch.turn_off
+          data:
+            entity_id: ${receiver_entity}
+  - id: fire_event
+    mode: parallel
+    parameters:
+      type: string
+      detail: string
+    then:
+      - homeassistant.event:
+          event: esphome.tenderlift_guard
+          data:
+            type: !lambda return type;
+            detail: !lambda return detail;
+  - id: notify_fault
+    mode: parallel
+    parameters:
+      detail: string
+    then:
+      - homeassistant.action:
+          action: persistent_notification.create
+          data:
+            notification_id: tenderlift_guard_fault
+            title: "Tender lift remote fault"
+            message: !lambda |-
+              return "Tender remote fault - receiver disabled: " + detail + ". Press 'Clear fault' on the Tenderlift Guard to re-enable.";
+
+interval:
+  # The guard's clock: settings in, actions out, entities published on change.
+  - interval: 100ms
+    then:
+      - lambda: |-
+          auto &g = tlg::guard();
+          uint32_t now = millis();
+          g.cfg.arm_window_ms = (uint32_t) (id(arm_window).state * 60000.0f);
+          g.cfg.gap_ms = (uint32_t) (id(sequence_gap).state * 1000.0f);
+          g.cfg.pause_ms = (uint32_t) (id(sequence_pause).state * 1000.0f);
+          g.cfg.stuck_ms = (uint32_t) (id(stuck_threshold).state * 1000.0f);
+          g.cfg.confirm = (tlg::Confirm) id(confirm_mode).active_index().value_or(0);
+          g.cfg.lockout = id(lockout).state;
+          g.cfg.manual_auto_off = id(manual_auto_off).state;
+          g.tick(now);
+
+          for (auto &a : g.take_actions()) {
+            switch (a.act) {
+              case tlg::Act::RECEIVER_ON:
+                ESP_LOGI("guard", "receiver ON requested");
+                id(receiver_on).execute();
+                break;
+              case tlg::Act::RECEIVER_OFF:
+                ESP_LOGI("guard", "receiver OFF requested");
+                id(receiver_off).execute();
+                break;
+              case tlg::Act::EVENT:
+                ESP_LOGI("guard", "event %s: %s", a.type.c_str(), a.detail.c_str());
+                id(fire_event).execute(a.type, a.detail);
+                break;
+              case tlg::Act::NOTIFY_FAULT:
+                id(notify_fault).execute(a.detail);
+                break;
+              case tlg::Act::SAVE:
+                id(remote_1) = g.ids[0];
+                id(remote_2) = g.ids[1];
+                id(remote_3) = g.ids[2];
+                id(fault_latched) = g.fault_latched();
+                global_preferences->sync();
+                break;
+            }
+          }
+
+          static std::string state, event, prints;
+          static uint32_t remaining = 0xFFFFFFFF, matched = 0xFFFFFFFF, foreign = 0xFFFFFFFF, slow = 0;
+          static float rssi = 1;
+          if (state != g.state_name())
+            id(guard_state).publish_state(state = g.state_name());
+          if (event != g.last_event)
+            id(last_event).publish_state(event = g.last_event);
+          if (prints != g.fingerprints())
+            id(learned_remotes).publish_state(prints = g.fingerprints());
+          uint32_t rem = (g.remaining_s(now) + 9) / 10 * 10;  // 10 s steps
+          if (rem != remaining)
+            id(arm_remaining).publish_state(remaining = rem);
+          if (now - slow > 5000) {  // counters and RSSI at most every 5 s
+            slow = now;
+            if (matched != g.matched)
+              id(packets_matched).publish_state(matched = g.matched);
+            if (foreign != g.foreign)
+              id(packets_foreign).publish_state(foreign = g.foreign);
+            if (rssi != g.last_rssi)
+              id(remote_rssi).publish_state(rssi = g.last_rssi);
+          }
+
+          // OLED off after 60 s without activity
+          bool want = now - g.last_activity < 60000 && id(bat_status) != (int) tlg::Bat::CRITICAL;
+          if (want != id(display_on)) {
+            id(display_on) = want;
+            if (want)
+              id(oled).turn_on();
+            else
+              id(oled).turn_off();
+          }
+  - interval: 60s
+    then:
+      - script.execute: measure_battery
+  # Long-term stability: recalibrate and re-enter receive while nothing is going on.
+  - interval: 30min
+    then:
+      - if:
+          condition:
+            lambda: return !tlg::guard().press_active() && tlg::guard().state != tlg::State::PENDING;
+          then:
+            - sx126x.set_mode_standby: radio
+            - sx126x.run_image_cal: radio
+            - sx126x.set_mode_rx: radio
+
+text_sensor:
+  - platform: homeassistant
+    id: receiver_state
+    entity_id: ${receiver_entity}
+    internal: true
+    on_value:
+      - lambda: |-
+          tlg::Sw s = x == "on" ? tlg::Sw::ON : x == "off" ? tlg::Sw::OFF : tlg::Sw::UNKNOWN;
+          tlg::guard().on_switch(s, millis());
+  - platform: template
+    id: guard_state
+    name: "State"
+    icon: mdi:shield-lock
+  - platform: template
+    id: last_event
+    name: "Last event"
+  - platform: template
+    id: learned_remotes
+    name: "Learned remotes"
+    entity_category: diagnostic
+  - platform: template
+    id: battery_status
+    name: "Battery status"
+    icon: mdi:battery-heart-variant
+  - platform: template
+    id: last_packet
+    name: "Last packet"
+    entity_category: diagnostic
+
+sensor:
+  - platform: adc
+    id: vbat_adc
+    internal: true
+    pin: GPIO1
+    attenuation: 12db
+    samples: 16
+    update_interval: never
+  - platform: template
+    id: battery_voltage
+    name: "Battery voltage"
+    unit_of_measurement: V
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    update_interval: never
+    filters:
+      - multiply: ${vbat_factor}
+      # After measuring with a multimeter, a 2-point calibration can go here:
+      # - calibrate_linear: [3.70 -> 3.70, 4.10 -> 4.10]
+      - sliding_window_moving_average:
+          window_size: 5
+          send_every: 1
+    on_value:
+      - lambda: |-
+          tlg::Bat b = tlg::battery_status(x);
+          if (b == tlg::Bat::ABSENT)
+            id(battery_soc).publish_state(NAN);
+          else
+            id(battery_soc).publish_state(roundf(tlg::lipo_soc(x)));
+
+          auto &g = tlg::guard();
+          // A battery problem must never leave the receiver powered.
+          if (b == tlg::Bat::CRITICAL && (g.state == tlg::State::ARMED || g.state == tlg::State::PENDING)) {
+            ESP_LOGW("battery", "critical (%.2f V) - disarming", x);
+            g.disarm(millis(), "battery critical");
+          }
+
+          int prev = id(bat_status);
+          if ((int) b == prev)
+            return;
+          id(bat_status) = (int) b;
+          id(battery_status).publish_state(tlg::battery_status_name(b));
+          char detail[32];
+          snprintf(detail, sizeof(detail), "%.2f V", x);
+          // enum order: ABSENT, EXTERNAL, DISCHARGING, LOW, CRITICAL
+          if (b == tlg::Bat::LOW && (prev < 0 || (int) b > prev))
+            id(fire_event).execute("battery_low", detail);
+          else if (b == tlg::Bat::CRITICAL)
+            id(fire_event).execute("battery_critical", detail);
+          else if (b == tlg::Bat::ABSENT && prev >= 0)
+            id(fire_event).execute("battery_absent", detail);
+  - platform: template
+    id: battery_soc
+    name: "Battery"
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: arm_remaining
+    name: "Arm time remaining"
+    unit_of_measurement: s
+    device_class: duration
+    accuracy_decimals: 0
+  - platform: template
+    id: remote_rssi
+    name: "Remote RSSI"
+    unit_of_measurement: dBm
+    device_class: signal_strength
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    id: packets_matched
+    name: "Packets matched"
+    state_class: total_increasing
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    id: packets_foreign
+    name: "Foreign Quick packets"
+    state_class: total_increasing
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+button:
+  - platform: template
+    name: "Learn remote"
+    icon: mdi:remote
+    on_press:
+      - lambda: tlg::guard().learn_start(millis());
+  - platform: template
+    name: "Forget remotes"
+    entity_category: config
+    on_press:
+      - lambda: tlg::guard().forget(millis());
+  - platform: template
+    name: "Clear fault"
+    on_press:
+      - lambda: tlg::guard().clear_fault(millis());
+  - platform: template
+    name: "Confirm"
+    on_press:
+      - lambda: tlg::guard().confirm(millis());
+  - platform: template
+    name: "Disarm now"
+    on_press:
+      - lambda: tlg::guard().disarm(millis());
+
+number:
+  - platform: template
+    id: arm_window
+    name: "Arm window"
+    unit_of_measurement: min
+    min_value: 1
+    max_value: 30
+    step: 1
+    initial_value: 10
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  # Arming sequence: 3 or more UP presses, 3 or more DOWN presses, then quiet.
+  - platform: template
+    id: sequence_gap
+    name: "Sequence press gap"  # longest pause allowed between two presses
+    unit_of_measurement: s
+    min_value: 1
+    max_value: 10
+    step: 0.5
+    initial_value: 3
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    id: sequence_pause
+    name: "Sequence pause"  # quiet time after the sequence before it arms
+    unit_of_measurement: s
+    min_value: 2
+    max_value: 10
+    step: 0.5
+    initial_value: 2
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    id: stuck_threshold
+    name: "Stuck-TX threshold"
+    unit_of_measurement: s
+    min_value: 6
+    max_value: 30
+    step: 1
+    initial_value: 8
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+select:
+  - platform: template
+    id: confirm_mode
+    name: "Confirmation mode"
+    options: [Gesture, Phone, Both]  # order matches tlg::Confirm
+    initial_option: Gesture
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+switch:
+  - platform: template
+    id: lockout
+    name: "Lockout"
+    icon: mdi:lock
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - platform: template
+    id: manual_auto_off
+    name: "Auto-off for manual activation"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+
+binary_sensor:
+  # PRG button: a click wakes the display, a 3 s press starts learning.
+  - platform: gpio
+    id: prg_button
+    internal: true
+    pin:
+      number: GPIO0
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+      ignore_strapping_warning: true
+    on_click:
+      - min_length: 30ms
+        max_length: 1s
+        then:
+          - lambda: tlg::guard().last_activity = millis();
+      - min_length: 3s
+        max_length: 15s
+        then:
+          - lambda: tlg::guard().learn_start(millis());

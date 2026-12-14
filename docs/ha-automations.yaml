@@ -1,0 +1,230 @@
+# Tenderlift Guard - Home Assistant automations (Step 4).
+#
+# NOT APPLIED. For review. They are written to be appended to
+# /config/automations.yaml on Snowdrop, the file the automation editor manages.
+#
+# Entities: the guard's are prefixed engine_room_port_tenderlift_guard_ (the
+# device was put in the area "Engine room port"). The receiver is
+# switch.scheiber_tenderlift. Crew = notify.onboard_manager_role_crew, as the
+# freshwater automations use it.
+#
+# The guard reports everything as one event, esphome.tenderlift_guard, with
+# `type` and `detail`.
+
+# 1. Tell the crew whenever the guard switches the receiver, and when it
+#    refuses a request because of the lockout. Switching the receiver by hand
+#    in HA is not announced.
+- id: tenderlift_guard_notify_crew
+  alias: 'Tenderlift Guard: notify crew'
+  description: >-
+    Push to all crew when the guard powers the Quick receiver or cuts its power,
+    and when a request from the remote was ignored because of the lockout.
+  mode: queued
+  trigger:
+  - platform: event
+    event_type: esphome.tenderlift_guard
+  variables:
+    type: '{{ trigger.event.data.type }}'
+    detail: '{{ trigger.event.data.detail }}'
+  condition:
+  - condition: template
+    value_template: >-
+      {{ (type == 'armed' and detail != 'switched on in HA')
+         or (type == 'disarmed' and detail != 'switched off in HA')
+         or type == 'request_ignored' }}
+  action:
+  - action: notify.onboard_manager_role_crew
+    data:
+      title: >-
+        {% if type == 'armed' %}Tender lift remote ENABLED
+        {% elif type == 'disarmed' %}Tender lift remote disabled
+        {% else %}Tender lift request ignored{% endif %}
+      message: >-
+        {% if type == 'armed' %}The guard powered the Quick receiver ({{ detail }}).
+        It switches off again {{ states('number.engine_room_port_tenderlift_guard_arm_window') | int(10) }} min after the last press.
+        {% elif type == 'disarmed' %}The guard cut the Quick receiver's power ({{ detail }}).
+        {% else %}The remote asked for the tender lift while the lockout is on.{% endif %}
+      data:
+        tag: tenderlift_guard
+
+# 2. Fault: the remote is transmitting by itself. Critical push to all crew.
+- id: tenderlift_guard_fault_notify
+  alias: 'Tenderlift Guard: fault'
+  description: >-
+    The guard latched a fault (remote transmitting continuously or flickering)
+    and cut the receiver's power. Critical push; stays until "Clear fault".
+  mode: queued
+  trigger:
+  - platform: event
+    event_type: esphome.tenderlift_guard
+    event_data:
+      type: fault
+  action:
+  - action: notify.onboard_manager_role_crew
+    data:
+      title: 'TENDER LIFT REMOTE FAULT'
+      message: >-
+        Tender remote transmitting by itself - receiver disabled
+        ({{ trigger.event.data.detail }}). Check the remote, then press
+        "Clear fault" on the Tenderlift Guard.
+      data:
+        tag: tenderlift_guard_fault
+        push:
+          sound:
+            name: default
+            critical: 1
+            volume: 1.0
+
+# 3. Safety net, independent of the guard: the receiver is never left on
+#    longer than the arm window plus 5 minutes, whoever switched it on. Checked
+#    every minute from the switch's own last change, so it also works after a
+#    guard reboot. Note: this also ends a long working session; arm again.
+- id: tenderlift_receiver_max_on_time
+  alias: 'Tenderlift: receiver maximum on-time'
+  description: >-
+    Turns the Quick receiver off once it has been on for the guard's arm window
+    plus 5 minutes (15 minutes if the guard is unavailable). Independent of the
+    guard, which has its own timer.
+  mode: single
+  trigger:
+  - platform: time_pattern
+    minutes: '/1'
+  condition:
+  - condition: state
+    entity_id: switch.scheiber_tenderlift
+    state: 'on'
+  - condition: template
+    value_template: >-
+      {% set limit = states('number.engine_room_port_tenderlift_guard_arm_window') | float(10) + 5 %}
+      {{ (now() - states.switch.scheiber_tenderlift.last_changed).total_seconds() > limit * 60 }}
+  action:
+  - action: switch.turn_off
+    target:
+      entity_id: switch.scheiber_tenderlift
+  - action: notify.onboard_manager_role_crew
+    data:
+      title: 'Tender lift remote disabled'
+      message: The Quick receiver reached its maximum on-time and was switched off by Home Assistant.
+      data:
+        tag: tenderlift_guard
+
+# 4. The guard went away while the receiver is on: switch it off.
+- id: tenderlift_guard_unavailable
+  alias: 'Tenderlift Guard: unavailable while receiver on'
+  description: >-
+    If the guard is unavailable for a minute while the Quick receiver is on,
+    switch the receiver off and tell the crew. Switching the receiver on by
+    hand while the guard is away still works; automation 3 then limits it.
+  mode: single
+  trigger:
+  - platform: state
+    entity_id: sensor.engine_room_port_tenderlift_guard_state
+    to: unavailable
+    for: 00:01:00
+  condition:
+  - condition: state
+    entity_id: switch.scheiber_tenderlift
+    state: 'on'
+  action:
+  - action: switch.turn_off
+    target:
+      entity_id: switch.scheiber_tenderlift
+  - action: notify.onboard_manager_role_crew
+    data:
+      title: 'Tender lift remote disabled'
+      message: The Tenderlift Guard went offline while the Quick receiver was on. The receiver was switched off.
+      data:
+        tag: tenderlift_guard
+
+# 5. Phone confirmation (confirmation mode "Phone" or "Both"). Sent to all
+#    crew; whoever taps "Enable" first confirms.
+- id: tenderlift_guard_confirm_ask
+  alias: 'Tenderlift Guard: ask for phone confirmation'
+  description: Actionable notification when the remote requests the tender lift and the phone has to confirm.
+  mode: single
+  trigger:
+  - platform: event
+    event_type: esphome.tenderlift_guard
+    event_data:
+      type: confirm_request
+  action:
+  - action: notify.onboard_manager_role_crew
+    data:
+      title: 'Enable tender lift remote?'
+      message: The tender remote is asking for power. Valid for 60 seconds.
+      data:
+        tag: tenderlift_guard_confirm
+        actions:
+        - action: TENDERLIFT_CONFIRM
+          title: Enable
+        - action: TENDERLIFT_IGNORE
+          title: Ignore
+          destructive: true
+- id: tenderlift_guard_confirm_answer
+  alias: 'Tenderlift Guard: phone confirmed'
+  description: Passes the "Enable" answer of the actionable notification to the guard.
+  mode: single
+  trigger:
+  - platform: event
+    event_type: mobile_app_notification_action
+    event_data:
+      action: TENDERLIFT_CONFIRM
+  action:
+  - action: button.press
+    target:
+      entity_id: button.engine_room_port_tenderlift_guard_confirm
+
+# 6. Optional: lockout at night. Created disabled; enable it in the UI if wanted.
+- id: tenderlift_guard_lockout_night
+  alias: 'Tenderlift Guard: lockout at night'
+  description: Lockout on from 22:00 to 07:00. The fault guard keeps working during lockout.
+  initial_state: false
+  mode: single
+  trigger:
+  - platform: time
+    at: '22:00:00'
+    id: 'on'
+  - platform: time
+    at: '07:00:00'
+    id: 'off'
+  action:
+  - action: 'switch.turn_{{ trigger.id }}'
+    target:
+      entity_id: switch.engine_room_port_tenderlift_guard_lockout
+
+# 7. Battery of the guard (the LiPo on the Heltec): low, critical, removed.
+- id: tenderlift_guard_battery
+  alias: 'Tenderlift Guard: battery'
+  description: >-
+    Push to crew when the guard's own battery is low or critical, or has been
+    reported absent for 10 minutes.
+  mode: queued
+  trigger:
+  - platform: event
+    event_type: esphome.tenderlift_guard
+    event_data:
+      type: battery_low
+    id: low
+  - platform: event
+    event_type: esphome.tenderlift_guard
+    event_data:
+      type: battery_critical
+    id: critical
+  - platform: state
+    entity_id: sensor.engine_room_port_tenderlift_guard_battery_status
+    to: absent
+    for: '00:10:00'
+    id: absent
+  action:
+  - action: notify.onboard_manager_role_crew
+    data:
+      title: >-
+        {% if trigger.id == 'critical' %}Tenderlift Guard battery CRITICAL
+        {% elif trigger.id == 'low' %}Tenderlift Guard battery low
+        {% else %}Tenderlift Guard battery missing{% endif %}
+      message: >-
+        {% if trigger.id == 'absent' %}No battery reading for 10 min.
+        {% else %}{{ trigger.event.data.detail }}, {{ states('sensor.engine_room_port_tenderlift_guard_battery') }} %.
+        {% if trigger.id == 'critical' %}The guard disarmed the receiver and turned its display off.{% endif %}{% endif %}
+      data:
+        tag: tenderlift_guard_battery
