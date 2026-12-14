@@ -299,6 +299,39 @@ int main() {
     s.g.forget(s.now);
     CHECK(s.g.fingerprints() == "none");
   }
+  {  // a fault clears itself once the remote has been quiet for the recovery time
+    Sim s = Sim::learned();
+    s.press(UP, 9000, false);  // stuck transmitting
+    CHECK(s.g.state == State::FAULT && s.faults == 1);
+    s.wait(200000);
+    CHECK(s.g.state == State::FAULT);
+    s.press(UP, 200);  // any frame of the remote starts the quiet time again
+    s.wait(200000);
+    CHECK(s.g.state == State::FAULT && s.g.fault_remaining_s(s.now) > 0);
+    s.wait(101000);
+    CHECK(s.g.state == State::IDLE && s.saw("fault_cleared") && !s.g.fault_latched() && s.on == 0);
+    s.sequence();  // and the guard works again
+    CHECK(s.g.state == State::ARMED && s.on == 1);
+
+    Sim t = Sim::learned();  // a remote that keeps transmitting never recovers
+    t.press(UP, 400000, false);
+    CHECK(t.g.state == State::FAULT);
+
+    Sim u = Sim::learned();  // recovery disabled: latched until cleared by hand
+    u.g.cfg.fault_recover_ms = 0;
+    u.press(UP, 9000, false);
+    u.wait(3600000);
+    CHECK(u.g.state == State::FAULT && u.g.fault_remaining_s(u.now) == 0);
+    u.g.clear_fault(u.now);
+    CHECK(u.g.state == State::IDLE);
+
+    Sim v = Sim::learned();  // latched across a reboot: the quiet time starts at boot
+    v.g.restore_fault(true);
+    v.wait(299000);
+    CHECK(v.g.state == State::FAULT);
+    v.wait(2000);
+    CHECK(v.g.state == State::IDLE);
+  }
   printf("all guard tests passed\n");
   return 0;
 }

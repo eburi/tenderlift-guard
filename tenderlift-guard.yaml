@@ -207,6 +207,12 @@ display:
       } else if (g.state == tlg::State::PENDING) {
         it.printf(0, 24, id(font_small), "UP %d/3  DOWN %d/3%s", g.seq_up(), g.seq_down(),
                   g.sequence_complete() ? "  wait" : "");
+      } else if (g.state == tlg::State::FAULT) {
+        uint32_t s = g.fault_remaining_s(now);
+        if (s > 0)
+          it.printf(0, 24, id(font_small), "auto-clear in %u:%02u", (unsigned) (s / 60), (unsigned) (s % 60));
+        else
+          it.print(0, 24, id(font_small), "clear it in HA");
       } else {
         it.printf(0, 24, id(font_small), "remotes: %s", g.fingerprints().c_str());
       }
@@ -292,6 +298,7 @@ interval:
           g.cfg.gap_ms = (uint32_t) (id(sequence_gap).state * 1000.0f);
           g.cfg.pause_ms = (uint32_t) (id(sequence_pause).state * 1000.0f);
           g.cfg.stuck_ms = (uint32_t) (id(stuck_threshold).state * 1000.0f);
+          g.cfg.fault_recover_ms = (uint32_t) (id(fault_recovery).state * 60000.0f);
           g.cfg.confirm = (tlg::Confirm) id(confirm_mode).active_index().value_or(0);
           g.cfg.lockout = id(lockout).state;
           g.cfg.manual_auto_off = id(manual_auto_off).state;
@@ -552,6 +559,18 @@ number:
     max_value: 30
     step: 1
     initial_value: 8
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  # A fault clears itself once the learned remotes have been silent this long.
+  - platform: template
+    id: fault_recovery
+    name: "Fault auto-recovery"  # 0 = never, only "Clear fault"
+    unit_of_measurement: min
+    min_value: 0
+    max_value: 60
+    step: 1
+    initial_value: 5
     optimistic: true
     restore_value: true
     entity_category: config

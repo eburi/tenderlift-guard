@@ -54,7 +54,12 @@ c++ -std=c++17 -Wall -I. tests/test_battery.cpp -o /tmp/test_battery && /tmp/tes
   stuck-TX threshold while the receiver is off (120 s while armed, so a normal
   lift run is not a fault), or more than 20 presses in 30 s. The receiver is
   switched off, HA gets an event and a persistent notification, and the fault
-  stays latched, across reboots, until "Clear fault".
+  stays latched, across reboots, until "Clear fault" or until it recovers.
+- **Fault recovery:** once the learned remotes have sent nothing for "Fault
+  auto-recovery" (5 min, 0 = never) the fault clears itself and the guard is
+  IDLE again. Every frame of a learned remote, and a reboot, starts that time
+  again, so a remote that is still transmitting stays in FAULT. The display
+  shows the time left.
 - **Lockout:** requests are ignored and reported; the fault guard keeps working.
 - **Reboot:** comes up IDLE (or FAULT if latched) and switches the receiver off
   if it finds it on.
